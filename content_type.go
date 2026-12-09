@@ -71,27 +71,47 @@ func (c *ContentType) Integrate(trans *Transaction, item *Item) {
 	c.Type.Integrate(trans.Doc, item)
 }
 
+// Delete deletes everything the type holds along with it, as Yjs's
+// ContentType.delete does: every element of its list and the current value of
+// every key of its map. Left in place, they stay live under a deleted parent —
+// out of reach, never collected, and written into every encoded state.
 func (c *ContentType) Delete(trans *Transaction) {
-	// TODO
-
-	// item := c.Type.StartItem()
-	// for item != nil {
-	// 	if !item.Deleted() {
-	// 		item.Delete(trans)
-	// 	} else {
-	// 		// Whis will be gc'd later and we want to merge it if possible
-	// 		// We try to merge all deleted items after each transaction,
-	// 		// but we have no knowledge about that this needs to be merged
-	// 		// since it is not in transaction.ds. Hence we add it to transaction._mergeStructs
-	// 		//trans._mergeStructs.push(item)
-	// 	}
-	// 	item = item.Right
-	// }
-
+	deleteChild := func(item *Item) {
+		if !item.Deleted() {
+			item.Delete(trans)
+		} else if item.ID.Clock < trans.BeforeState[item.ID.Client] {
+			// Already deleted, so it is not in this transaction's delete set,
+			// but it will be collected after it; queue it to be merged.
+			trans.MergeStructs = append(trans.MergeStructs, item)
+		}
+	}
+	for item := c.Type.StartItem(); item != nil; item = item.Right {
+		deleteChild(item)
+	}
+	for _, item := range c.Type.GetMap() {
+		deleteChild(item)
+	}
+	delete(trans.Changed, c.Type)
 }
 
+// GC collects everything the type holds, as Yjs's ContentType.gc does: each
+// child is replaced by a GC struct, since its parent is gone. A key's earlier
+// values hang off its current one to the left.
 func (c *ContentType) GC(store *StructStore) {
-	// TODO
+	for item := c.Type.StartItem(); item != nil; {
+		next := item.Right
+		item.GC(store, true)
+		item = next
+	}
+	c.Type.SetStartItem(nil)
+	for _, item := range c.Type.GetMap() {
+		for item != nil {
+			left := item.Left
+			item.GC(store, true)
+			item = left
+		}
+	}
+	c.Type.SetMap(make(map[string]*Item))
 }
 
 func (c *ContentType) Write(encoder *UpdateEncoderV1, offset Number) error {
