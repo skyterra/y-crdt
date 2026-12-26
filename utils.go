@@ -36,14 +36,9 @@ func SpliceStruct(ss *[]IAbstractStruct, start Number, deleteCount Number, eleme
 
 		// move the remaining elements forward to position of the elements to be deleted.
 		first := start + len(elements)
-		second := start + deleteCount
-		for i := second; i < len(*ss); i++ {
-			(*ss)[first] = (*ss)[second]
-			first++
-			second++
-		}
-
-		*ss = (*ss)[:first]
+		n := copy((*ss)[first:], (*ss)[start+deleteCount:])
+		clear((*ss)[first+n:])
+		*ss = (*ss)[:first+n]
 		return
 	}
 
@@ -59,10 +54,7 @@ func SpliceStruct(ss *[]IAbstractStruct, start Number, deleteCount Number, eleme
 	originLength := len(*ss)
 	(*ss) = (*ss)[:len(*ss)+len(elements)-deleteCount]
 
-	offset := len(elements) - deleteCount
-	for i := originLength - 1; i >= start; i-- {
-		(*ss)[i+offset] = (*ss)[i]
-	}
+	copy((*ss)[start+len(elements):], (*ss)[start+deleteCount:originLength])
 
 	partSlice := (*ss)[:start]
 	partSlice = append(partSlice, elements...)
