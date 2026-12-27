@@ -118,20 +118,87 @@ func AddChangedTypeToTransaction(trans *Transaction, t IAbstractType, parentSub 
 }
 
 func TryToMergeWithLeft(structs *[]IAbstractStruct, pos Number) {
-	left := (*structs)[pos-1]
-	right := (*structs)[pos]
+	if mergeWithLeft((*structs)[pos-1], (*structs)[pos]) {
+		SpliceStruct(structs, pos, 1, nil)
+	}
+}
 
-	if left.Deleted() == right.Deleted() && IsSameType(left, right) {
-		if left.MergeWith(right) {
-			SpliceStruct(structs, pos, 1, nil)
-			if IsItemPtr(right) {
-				r := right.(*Item)
-				if r.ParentSub != "" && r.Parent.(IAbstractType).GetMap()[r.ParentSub] == right {
-					r.Parent.(IAbstractType).GetMap()[r.ParentSub] = left.(*Item)
+// mergeWithLeft merges right into left, its left neighbour in a client's
+// structs, if the two can be merged, and reports whether they were. The caller
+// removes right from the structs.
+func mergeWithLeft(left, right IAbstractStruct) bool {
+	if left.Deleted() != right.Deleted() || !IsSameType(left, right) || !left.MergeWith(right) {
+		return false
+	}
+	if IsItemPtr(right) {
+		r := right.(*Item)
+		if r.ParentSub != "" && r.Parent.(IAbstractType).GetMap()[r.ParentSub] == right {
+			r.Parent.(IAbstractType).GetMap()[r.ParentSub] = left.(*Item)
+		}
+	}
+	return true
+}
+
+// indexRange is an inclusive range of indices into one client's structs.
+type indexRange struct {
+	from, to Number
+}
+
+// tryToMergeRangesWithLeft tries to merge the struct at every index in ranges
+// with its left neighbour, as calling TryToMergeWithLeft at each of them would,
+// but removes the merged structs from the slice in one pass. TryToMergeWithLeft
+// removes each with a splice that shifts every struct after it, so merging m of
+// n structs one at a time costs O(m*n): minutes for a document loaded with
+// hundreds of thousands of deleted runs to merge. This costs the indices
+// visited and, once anything merges, one shift of the structs after the first
+// merge.
+//
+// Merging is order-independent: a run of mergeable structs ends up as one struct
+// whichever pair is merged first, so going left to right gives the result
+// going right to left does.
+func tryToMergeRangesWithLeft(structs *[]IAbstractStruct, ranges []indexRange) {
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].from < ranges[j].from })
+	ss := *structs
+	kept := -1 // once a merge has begun compacting ss, the index of the last struct kept
+	next := 0  // once compacting, the first index not yet moved into place
+	for ri := 0; ri < len(ranges); ri++ {
+		from, to := Max(ranges[ri].from, 1), Min(ranges[ri].to, len(ss)-1)
+		for ri+1 < len(ranges) && ranges[ri+1].from <= to+1 {
+			ri++
+			to = Max(to, Min(ranges[ri].to, len(ss)-1))
+		}
+		if from > to {
+			continue
+		}
+		if kept >= 0 {
+			kept += copy(ss[kept+1:], ss[next:from])
+			next = from
+		}
+		for i := from; i <= to; i++ {
+			left, right := ss[i-1], ss[i]
+			if kept >= 0 {
+				left = ss[kept]
+			}
+			if mergeWithLeft(left, right) {
+				if kept < 0 {
+					kept = i - 1
 				}
+				next = i + 1
+				continue
+			}
+			if kept >= 0 {
+				kept++
+				ss[kept] = right
+				next = i + 1
 			}
 		}
 	}
+	if kept < 0 {
+		return
+	}
+	kept += copy(ss[kept+1:], ss[next:])
+	clear(ss[kept+1:])
+	*structs = ss[:kept+1]
 }
 
 func TryGcDeleteSet(ds *DeleteSet, store *StructStore, gcFilter func(item *Item) bool) {
@@ -163,25 +230,20 @@ func TryGcDeleteSet(ds *DeleteSet, store *StructStore, gcFilter func(item *Item)
 }
 
 func TryMergeDeleteSet(ds *DeleteSet, store *StructStore) {
-	// try to merge deleted / gc'd items
-	// merge from right to left for better efficiecy and so we don't miss any merge targets
+	// try to merge deleted / gc'd items: every struct that starts in a deleted
+	// range, and the one right after the range
 	for client, deleteItems := range ds.Clients {
 		structs := store.Clients[client]
-		for di := len(deleteItems) - 1; di >= 0; di-- {
-			deleteItem := deleteItems[di]
-			// start with merging the item next to the last deleted item
-			n, _ := FindIndexSS(*structs, deleteItem.Clock+deleteItem.Length-1)
-			mostRightIndexToCheck := Min(len(*structs)-1, 1+n)
-
-			si := mostRightIndexToCheck
-			s := (*structs)[si]
-			for si > 0 && s.GetID().Clock >= deleteItem.Clock {
-				TryToMergeWithLeft(structs, si)
-
-				si--
-				s = (*structs)[si]
+		ranges := make([]indexRange, 0, len(deleteItems))
+		for _, deleteItem := range deleteItems {
+			first, _ := FindIndexSS(*structs, deleteItem.Clock)
+			if (*structs)[first].GetID().Clock < deleteItem.Clock {
+				first++
 			}
+			last, _ := FindIndexSS(*structs, deleteItem.Clock+deleteItem.Length-1)
+			ranges = append(ranges, indexRange{from: first, to: last + 1})
 		}
+		tryToMergeRangesWithLeft(structs, ranges)
 	}
 }
 
@@ -260,12 +322,8 @@ func CleanupTransactions(transactionCleanups []*Transaction, i Number) {
 			if beforeClock != clock {
 				structs := store.Clients[client]
 
-				// we iterate from right to left so we can safely remove entries
 				index, _ := FindIndexSS(*structs, beforeClock)
-				firstChangePos := Max(index, 1)
-				for i := len(*structs) - 1; i >= firstChangePos; i-- {
-					TryToMergeWithLeft(structs, i)
-				}
+				tryToMergeRangesWithLeft(structs, []indexRange{{from: index, to: len(*structs) - 1}})
 			}
 		}
 
